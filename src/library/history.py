@@ -30,7 +30,12 @@ class ImportReport:
     already_imported: bool = False
 
 
-def _parse(text: str, digest: str) -> tuple[list[Run], list[int], list[int]]:
+@dataclass(frozen=True)
+class _HistoryRun(Run):
+    parent_run_id: str | None = None
+
+
+def _parse(text: str, digest: str) -> tuple[list[_HistoryRun], list[int], list[int]]:
     try:
         data = json.loads(text.removeprefix("\ufeff"))
     except json.JSONDecodeError as exc:
@@ -41,7 +46,7 @@ def _parse(text: str, digest: str) -> tuple[list[Run], list[int], list[int]]:
 
     allowed = {f.name for f in fields(Run)} - {"id"}
     used: set[str] = set()
-    runs: list[Run] = []
+    runs: list[_HistoryRun] = []
     skipped: list[int] = []
     replaced: list[int] = []
     for number, row in enumerate(rows, 1):
@@ -60,7 +65,8 @@ def _parse(text: str, digest: str) -> tuple[list[Run], list[int], list[int]]:
         if values.get("audio_name") is None:
             values["audio_name"] = ""
         try:
-            run = Run(id=run_id, **values)
+            parent = row.get("parent_run_id")
+            run = _HistoryRun(id=run_id, parent_run_id=parent if isinstance(parent, str) else None, **values)
         except (TypeError, ValueError, OverflowError):
             skipped.append(number)
             continue
@@ -76,7 +82,7 @@ def _parse(text: str, digest: str) -> tuple[list[Run], list[int], list[int]]:
     return runs, skipped, replaced
 
 
-def _register(db: sqlite3.Connection, runs: list[Run]) -> None:
+def _register(db: sqlite3.Connection, runs: list[_HistoryRun]) -> None:
     roots: dict[str, list[str]] = defaultdict(list)
     winners: dict[str, str] = {}
     for run in runs:
@@ -88,17 +94,26 @@ def _register(db: sqlite3.Connection, runs: list[Run]) -> None:
             winners[summary] = run.id
 
     cards: dict[str, str] = {}
+    transcripts: dict[str, str | None] = {}
     for run in runs:
         parent = None
         transcript = path_key(run.transcript_path or "")
         if transcript and run.run_mode == "summarize" and len(roots[transcript]) == 1:
             parent = cards.get(roots[transcript][0])
+        if (
+            transcript
+            and run.run_mode == "summarize"
+            and run.parent_run_id
+            and transcripts.get(run.parent_run_id) == transcript
+        ):
+            parent = cards[run.parent_run_id]
+        transcripts[run.id] = transcript
         summary = path_key(run.summary_path or "")
         overwritten = summary is not None and winners.get(summary) != run.id
         cards[run.id] = append(db, run, parent, legacy=True, overwritten=overwritten)
 
 
-def _verify(db: sqlite3.Connection, runs: list[Run]) -> None:
+def _verify(db: sqlite3.Connection, runs: list[_HistoryRun]) -> None:
     expected = {run.id: run.paths for run in runs}
     for run_id, role, path in db.execute(
         """SELECT r.id,a.role,a.display_path FROM runs r LEFT JOIN run_artifacts a ON r.id=a.run_id"""

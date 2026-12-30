@@ -3,6 +3,17 @@ import { getBridge } from "./bridge";
 import type { ProgressEvent } from "./types";
 
 describe("browser bridge (mock)", () => {
+  it("preserves the edited original on a retry", async () => {
+    const bridge = await getBridge();
+    const req = { transcript_path: "C:/meetings/versions.txt", overrides: { provider: "ollama" } };
+    const first = await bridge.resummarize(req, () => {});
+    await bridge.saveSummary({ summary_path: first.summary_path!, summary_text: "old", mode: "medium" });
+    const next = await bridge.resummarize(req, () => {});
+    expect(next.summary_path).toContain("/versions/");
+    expect(next.summary_json_path).toBe(next.summary_path?.replace(/\.txt$/, ".json"));
+    expect((await bridge.readText(first.summary_path)).text).toBe("old");
+  });
+
   it("runs a successful pipeline and records history", async () => {
     const bridge = await getBridge();
     const events: ProgressEvent[] = [];

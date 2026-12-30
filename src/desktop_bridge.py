@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import sys
-import uuid
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -30,6 +29,7 @@ if TYPE_CHECKING:
 import secrets_store
 import workflows
 from config import PROVIDER_PRESETS, Settings
+from summary_versions import SummaryDestination
 from utils import write_text_atomic
 from workflows import RunOptions
 
@@ -408,24 +408,24 @@ def _history_referenced_paths(keys: tuple[str, ...] = _RESULT_PATH_KEYS) -> set[
     for it in _read_history():
         for key in keys:
             value = it.get(key)
-            if value:
-                with contextlib.suppress(OSError):
-                    allowed.add(Path(value).resolve())
+            if isinstance(value, str) and value:
+                with contextlib.suppress(OSError, RuntimeError):
+                    path = Path(value).absolute()
+                    if path.resolve() == path:
+                        allowed.add(path)
     return allowed
 
 
 def _is_readable_path(p: Path) -> bool:
-    """read_text is scoped (SEC-003) to files the UI legitimately re-opens: history-referenced
-    result files, or anything under the app data dir. Everything else is denied so a webview XSS
-    cannot turn read_text into an arbitrary-file read."""
+    """Only registered result paths. App-data also contains a private search index."""
     try:
         resolved = p.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
-    data = _data_dir().resolve()
-    if resolved == data or data in resolved.parents:
-        return True
-    return resolved in _history_referenced_paths()
+    if resolved != p.absolute():
+        return False
+    roles = ("summary_json_path",) if resolved.suffix.lower() == ".json" else ("transcript_path", "summary_path")
+    return resolved.suffix.lower() in (".txt", ".json") and resolved in _history_referenced_paths(roles)
 
 
 def _is_writable_summary_path(p: Path) -> bool:
@@ -648,6 +648,7 @@ def _build_run_options(payload: dict[str, Any]) -> RunOptions:
     transcript_path = payload.get("transcript_path")
     summary_path = payload.get("summary_path")
     return RunOptions(
+        destination=SummaryDestination(),
         audio_path=Path(audio_path) if audio_path else None,
         transcript_path=Path(transcript_path) if transcript_path else None,
         summary_path=Path(summary_path) if summary_path else None,
@@ -761,6 +762,23 @@ def resummarize(
     """
     options = _build_run_options(payload)
     settings = _load_settings()
+    transcript = options.transcript_path or settings.transcript
+    target = options.summary_path or transcript.with_name(f"{transcript.stem}_summary.txt")
+    # A retry has no output path. Never derive the next folder from a prior version.
+    prior = [
+        row
+        for row in _read_history()
+        if isinstance(row, dict)
+        and isinstance(row.get("transcript_path"), str)
+        and row["transcript_path"]
+        and Path(row["transcript_path"]).absolute() == transcript.absolute()
+    ]
+    managed = any(row.get("run_mode") in ("full", "transcribe") for row in prior)
+    repeat = any(row.get("summary_path") for row in prior)
+    root = transcript.parent if managed else (settings.output_dir or _data_dir() / "results")
+    options = dataclasses.replace(
+        options, summary_path=target, destination=SummaryDestination(version_root=root, force_version=repeat)
+    )
     provider = options.provider or settings.summarization.model.provider
     settings = _settings_with_api_key(settings, provider)
 
@@ -769,16 +787,24 @@ def resummarize(
     result = workflows.resummarize_one(
         options, settings=settings, progress=emit, cancel=cancel, summary_format=DESKTOP_SUMMARY_FORMAT
     )
-    _record_history(options, provider, settings, result, run_mode="summarize")
+    _record_history(
+        options, provider, settings, result, run_mode="summarize", parent_run_id=prior[0].get("id") if prior else None
+    )
     return result
 
 
 def _record_history(
-    options: RunOptions, provider: str, settings: Settings, result: workflows.RunResult, run_mode: str = "full"
+    options: RunOptions,
+    provider: str,
+    settings: Settings,
+    result: workflows.RunResult,
+    run_mode: str = "full",
+    parent_run_id: str | None = None,
 ) -> None:
     """Append a history entry (paths + metadata only — never transcript/summary text)."""
+    assert options.destination is not None
     entry = {
-        "id": str(uuid.uuid4()),
+        "id": str(options.destination.run_id),
         "created_at": datetime.now().astimezone().isoformat(),
         "run_mode": run_mode,
         "audio_path": str(options.audio_path) if options.audio_path else "",
@@ -796,6 +822,8 @@ def _record_history(
         "duration_seconds": None,
         "error_message": result.error_message,
     }
+    if parent_run_id:
+        entry["parent_run_id"] = parent_run_id
     _append_history(entry)
 
 

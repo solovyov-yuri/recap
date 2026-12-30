@@ -334,16 +334,13 @@ export function useRecap() {
     setSteps((prev) => ({ ...prev, summarize: { status: "pending", percent: null }, export: { status: "pending", percent: null } }));
     pushLog("running", "Повтор суммаризации по сохранённому транскрипту…");
 
-    // On partial_success result.summary_path is null; derive it next to the transcript (its per-run
-    // folder), NOT the audio — so the retried summary lands beside its transcript, not scattered.
-    const summaryPath = result?.summary_path ?? `${dirName(transcriptPath)}/${stem(audioPath)}_summary.txt`;
+    // The bridge allocates a fresh pair. An existing version is never an output target.
     const bridge = await getBridge();
     try {
       const res = await bridge.resummarize(
         {
           audio_path: audioPath,
           transcript_path: transcriptPath,
-          summary_path: summaryPath,
         },
         applyEvent,
       );
@@ -405,7 +402,7 @@ export function useRecap() {
     ]);
     const mode = item.run_mode ?? "full";
     setActiveHistoryId(item.id);
-    setAudioPath(item.audio_path);
+    setAudioPath(item.audio_path || item.transcript_path || null);
     setRunMode(mode);
     setRunConfig({ provider: item.provider, model: item.model, mode: item.mode });
     setSteps(stepsForStatus(item.status, mode));
