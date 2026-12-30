@@ -1,4 +1,4 @@
-"""Public catalog operations. No filesystem access to referenced artifacts."""
+"""Public catalog operations. Artifact reads are confined to explicit indexing jobs."""
 
 from __future__ import annotations
 
@@ -9,16 +9,17 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+from . import indexing, search
 from .history import ImportReport, import_history
-from .models import Card, ConflictError, Cursor, Filters, Item, Page, Run, key
+from .models import Card, ConflictError, Cursor, Filters, IndexStatus, Item, Page, Run, key
 from .schema import connect, transaction
 from .storage import append, changed, load_runs
 
 
-def _selection(filters: Filters) -> tuple[str, list[str], str]:
+def _selection(filters: Filters, expression: str = "", sort: str = "relevance") -> tuple[str, list[str | float], str]:
     """Keep the indexed recent-items path for queries without attempt filters."""
     clauses: list[str] = []
-    args: list[str] = []
+    args: list[str | float] = []
     for column, values in (
         ("status", filters.statuses),
         ("provider", filters.providers),
@@ -32,14 +33,36 @@ def _selection(filters: Filters) -> tuple[str, list[str], str]:
             clauses.append(f"x.finished_at {op} ?")
             args.append(bound.astimezone(UTC).isoformat(timespec="microseconds"))
     match, order, join = "r", "i.last_at", ""
+    source = "items i"
+    projection = "i.*,r.status AS latest_status"
+    latest = "JOIN runs r ON i.last_run_id=r.id"
+    prefix = extra = ""
+    if expression:
+        # Materialize scores before applying window functions (FTS5 auxiliary functions
+        # require a MATCH cursor). Reduce to a single best matching document per card.
+        prefix = """WITH hits AS MATERIALIZED (
+            SELECT rowid AS doc_id, rank AS score FROM documents_fts
+            WHERE documents_fts MATCH ? AND rank MATCH 'bm25(8.0,4.0,2.0,1.0)'
+        ) """
+        args.insert(0, expression)
+        source = "hits JOIN documents d ON d.id=hits.doc_id JOIN items i ON i.id=d.item_id"
+        # Carry narrow rows through the window sort. Hydrate only the requested page.
+        projection, latest = "i.id", ""
+        ranking = "hits.score," if sort == "relevance" else ""
+        extra = f""",d.role,hits.doc_id,hits.score,m.seq AS matched_seq,
+            row_number() OVER (PARTITION BY i.id ORDER BY {ranking}m.finished_at DESC,m.seq DESC,d.id) AS position"""
+        clauses.append("""(d.role='metadata' OR (i.excluded=0 AND
+            (d.role!='summary' OR x.has_version=1) AND EXISTS(
+                SELECT 1 FROM run_artifacts ra WHERE ra.run_id=x.id
+                AND ra.role=d.role AND ra.artifact_id=d.artifact_id)))""")
     if clauses:
         match, order = "m", "m.finished_at"
         join = f"""JOIN runs m ON m.seq=(
             SELECT x.seq FROM runs x WHERE x.item_id=i.id AND {" AND ".join(clauses)}
             ORDER BY x.finished_at DESC,x.seq DESC LIMIT 1)"""
-    sql = f"""SELECT i.*,r.status AS latest_status,{match}.id AS matched_run_id,
-              {match}.status AS matched_status,{order} AS matched_at
-              FROM items i JOIN runs r ON i.last_run_id=r.id {join} WHERE 1"""
+    sql = f"""{prefix}SELECT {projection},{match}.id AS matched_run_id,
+              {match}.status AS matched_status,{order} AS matched_at {extra}
+              FROM {source} {latest} {join} WHERE 1"""
     if filters.source_kinds:
         sql += f" AND i.source_kind IN ({','.join('?' for _ in filters.source_kinds)})"
         args.extend(filters.source_kinds)
@@ -82,6 +105,24 @@ class Library:
         """Explicit one-time cutover. Caller must have stopped legacy JSON writers."""
         return import_history(self._db, self._directory)
 
+    def index_status(self) -> IndexStatus:
+        with transaction(self._db, write=False):
+            return indexing.status(self._db)
+
+    def set_content_search(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("Explicit content search consent required")
+        with transaction(self._db):
+            indexing.configure(self._db, enabled)
+
+    def reindex(self, item_id: str | None = None) -> None:
+        """Invalidate stale text and schedule one item (including shared TXT) or all."""
+        with transaction(self._db):
+            indexing.reindex(self._db, item_id)
+
+    def index_pending(self, limit: int = 20) -> int:
+        return indexing.index_pending(self._db, limit)
+
     def record_run(self, run: Run, *, item_id: str | None = None) -> str:
         """Return the card ID. Only a retry can attach to an existing card."""
         with transaction(self._db):
@@ -91,6 +132,10 @@ class Library:
                     raise ConflictError("Conflicting run ID")
                 return existing[0]
             result = append(self._db, run, item_id)
+            if item_id is None:
+                indexing.refresh(self._db, result)
+            else:
+                indexing.enqueue_retry(self._db, result)
             changed(self._db)
             return result
 
@@ -145,40 +190,74 @@ class Library:
         *,
         tags: Sequence[str] = (),
         filters: Filters = Filters(),
+        sort: str = "relevance",
         limit: int = 50,
         cursor: Cursor | None = None,
     ) -> Page:
-        """Recent cards, optionally filtered by literal title/tag substring and all selected tags."""
-        if not 1 <= limit <= 100 or len(query) > 256:
+        """Search indexed documents when enabled, otherwise literal title/tag substrings."""
+        if not 1 <= limit <= 100 or len(query) > 256 or sort not in ("date", "relevance"):
             raise ValueError("Invalid page size or query length")
         term = key(query.strip())
         tag_keys = tuple(sorted(_tags(tags)))
         with transaction(self._db, write=False):
             generation = self._db.execute("SELECT generation FROM meta").fetchone()[0]
-            sql, args, order = _selection(filters)
+            expression = (
+                search.expression(term) if term and indexing.enabled(self._db) and indexing.available(self._db) else ""
+            )
+            sql, args, order = _selection(filters, expression, sort)
             if cursor:
-                if (generation, term, tag_keys, filters) != (
+                if (generation, term, tag_keys, filters, sort) != (
                     cursor.generation,
                     cursor.query,
                     cursor.tags,
                     cursor.filters,
+                    cursor.sort,
                 ):
                     raise ConflictError("Stale cursor")
-                sql += f" AND ({order},i.id)<(?,?)"
-                args.extend((cursor.last_at, cursor.item_id))
+                if not expression:
+                    sql += f" AND ({order},i.id)<(?,?)"
+                    args.extend((cursor.last_at, cursor.item_id))
             tag_sql = """SELECT 1 FROM item_tags it JOIN tags t ON it.tag_id=t.id WHERE it.item_id=i.id AND """
-            if term:
+            if term and not expression:
                 sql += f" AND (instr(i.title_key,?) OR EXISTS({tag_sql} instr(t.name_key,?)))"
                 args.extend((term, term))
             for tag in tag_keys:
                 sql += f" AND EXISTS({tag_sql} t.name_key=?)"
                 args.append(tag)
-            sql += f" ORDER BY {order} DESC,i.id DESC LIMIT ?"
+            if expression:
+                sql = f"SELECT * FROM ({sql}) WHERE position=1"
+                if cursor:
+                    if sort == "relevance":
+                        if cursor.score is None:
+                            raise ConflictError("Missing cursor score")
+                        sql += " AND (score>? OR (score=? AND (matched_at,id)<(?,?)))"
+                        args.extend((cursor.score, cursor.score))
+                    else:
+                        sql += " AND (matched_at,id)<(?,?)"
+                    args.extend((cursor.last_at, cursor.item_id))
+                ordering = ("score," if sort == "relevance" else "") + "matched_at DESC"
+                sql += f" ORDER BY {ordering},id DESC LIMIT ?"
+                sql = f"""SELECT page.*,i.*,r.status AS latest_status FROM ({sql}) page
+                          JOIN items i ON i.id=page.id JOIN runs r ON r.id=i.last_run_id
+                          ORDER BY {ordering},page.id DESC"""
+            else:
+                sql += f" ORDER BY {order} DESC,i.id DESC LIMIT ?"
             rows = self._db.execute(sql, (*args, limit + 1)).fetchall()
             cards = self._cards(rows[:limit])
+            if expression:
+                cards = search.highlight(self._db, expression, cards, rows[:limit])
             next_cursor = None
             if len(rows) > limit:
-                next_cursor = Cursor(generation, cards[-1].matched_at, cards[-1].id, term, tag_keys, filters)
+                next_cursor = Cursor(
+                    generation,
+                    cards[-1].matched_at,
+                    cards[-1].id,
+                    term,
+                    tag_keys,
+                    filters,
+                    rows[limit - 1]["score"] if expression else None,
+                    sort,
+                )
             return Page(cards, next_cursor)
 
     def _check_revision(self, item_id: str, revision: int) -> None:
@@ -230,6 +309,7 @@ class Library:
                    excluded=coalesce(?,excluded),revision=revision+1 WHERE id=?""",
                 (title, key(title) if title else None, excluded, item_id),
             )
+            indexing.refresh(self._db, item_id, metadata_only=excluded is None)
             changed(self._db)
             return self._card(item_id)
 

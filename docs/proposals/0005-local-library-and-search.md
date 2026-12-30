@@ -169,6 +169,38 @@ Backend выделяет слова, экранирует их как литер
 в неё. Фрагмент до 24 токенов передаётся массивом текстовых частей с признаком совпадения.
 React выводит их как текст с `<mark>`, без HTML из файлов.
 
+### Использование Python API
+
+Для проверки скопировать только тестовый `history.json` в отдельный профиль. Импорт выполнять
+до регистрации новых запусков, при остановленной записи в JSON. В профиле должны быть только
+доверенные ссылки. Регистрация пути не заменяет проверку разрешений на стороне bridge.
+
+```python
+from pathlib import Path
+from library import Filters, Library
+
+with Library(Path("data/library-test")) as catalog:
+    report = catalog.import_history()
+    # Только после явного согласия в данном профиле.
+    catalog.set_content_search(True)
+    while catalog.index_pending(limit=20):
+        pass
+    status = catalog.index_status()
+    page = catalog.search("бюджет сервер", filters=Filters(statuses=("success",)))
+    for hit in page.items:
+        item = catalog.get_item(hit.id)
+        matched = next(run for run in item.runs if run.id == hit.matched_run_id)
+```
+
+`index_pending` возвращает число завершённых заданий в порции. Ноль при ненулевом
+`status.pending` возможен, когда задания заняты другим процессом. После аварии аренда
+истекает через пять минут. Новый запуск ставит задачу в очередь транзакционно.
+После правки TXT вызвать `reindex(item_id)`, после чего снова обработать очередь.
+`reindex()` пересоздаёт весь производный индекс. Поиск между этими вызовами читает
+снимок SQLite и не проверяет диск. Непрочитанные файлы учитываются в `status.unreadable`.
+Для исключения карточки вызвать `update_item(id, revision, excluded=True)`. Отзыв общего
+согласия через `set_content_search(False)` удаляет таблицу FTS и очищает очередь.
+
 ### Предлагаемый контракт desktop
 
 React → `getBridge()` → тонкие Tauri-команды → Python repository. Пример запроса
