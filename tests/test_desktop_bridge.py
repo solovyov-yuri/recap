@@ -383,6 +383,63 @@ def test_run_recap_success_writes_history(tmp_path: Path, patch_factory: None, d
     assert "summary_text" not in entry
 
 
+def test_offline_library_import_of_bridge_run_retry_and_cancel(
+    tmp_path: Path, patch_factory: None, data_dir: Path
+) -> None:
+    from library import Library
+
+    audio = tmp_path / "Заседание.wav"
+    audio.write_bytes(b"RIFF" + b"\x00" * 32)
+    payload = {
+        "audio_path": str(audio),
+        "transcript_path": str(tmp_path / "Заседание.txt"),
+        "summary_path": str(tmp_path / "one.txt"),
+        "overrides": {"provider": "ollama", "mode": "medium"},
+    }
+    assert desktop_bridge.run_recap(payload).status == "success"
+    retry = dict(payload, summary_path=str(tmp_path / "two.txt"))
+    assert desktop_bridge.resummarize(retry).status == "success"
+    assert desktop_bridge.resummarize(retry, cancel=lambda: True).status == "cancelled"
+    entries = desktop_bridge.get_history()["items"]
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert not (data_dir / "library.sqlite3").exists()
+    with Library(data_dir) as lib:
+        assert lib.import_history().imported == 3
+    with Library(data_dir) as lib:
+        (card,) = lib.search("заседание").items
+        assert card.latest_status == "cancelled"
+        assert card.current_summary_run_id == entries[1]["id"]
+        item = lib.get_item(card.id)
+        assert item.version_ids == (entries[2]["id"], entries[1]["id"])
+        assert [run.id for run in item.runs] == [entry["id"] for entry in entries]
+    assert desktop_bridge.get_history()["items"] == entries
+    assert all(p.read_bytes() == contents for p, contents in before.items())
+
+
+def test_standalone_versions_are_independently_editable(tmp_path: Path, patch_factory: None, data_dir: Path) -> None:
+    from library import Library
+
+    text = tmp_path / "meeting.txt"
+    text.write_text("[0.00s -> 1.00s] обсуждение\n", encoding="utf-8")
+    request = {"transcript_path": str(text), "overrides": {"provider": "ollama"}}
+    first = desktop_bridge.resummarize(request)
+    original = tmp_path / "meeting_summary.txt"
+    assert first.summary_path == original
+    before = (original.read_bytes(), original.with_suffix(".json").read_bytes())
+    second = desktop_bridge.resummarize({**request, "summary_path": str(original)})
+    entries = desktop_bridge.get_history()["items"]
+    expected = data_dir / "results" / "versions" / entries[0]["id"] / original.name
+    assert second.summary_path == expected
+    assert second.summary_json_path == expected.with_suffix(".json")
+    desktop_bridge.save_summary({"summary_path": str(expected), "summary_text": "Вторая версия", "mode": "medium"})
+    assert desktop_bridge.read_text(str(expected))["text"] == "Вторая версия"
+    assert (original.read_bytes(), original.with_suffix(".json").read_bytes()) == before
+    with Library(data_dir) as lib:
+        lib.import_history()
+        (card,) = lib.search().items
+        assert lib.get_item(card.id).version_ids == (entries[1]["id"], entries[0]["id"])
+
+
 def test_save_summary_accepts_the_path_a_run_produced(tmp_path: Path, patch_factory: None, data_dir: Path) -> None:
     # The live flow: the UI edits the summary of a finished run and saves it back to the very path
     # the run reported, which the history entry references.
@@ -864,13 +921,11 @@ def test_read_text_missing(tmp_path: Path) -> None:
     assert res == {"text": None, "exists": False}
 
 
-def test_read_text_existing(data_dir: Path) -> None:
-    # A file under the app data dir is in scope (SEC-003).
-    f = desktop_bridge._data_dir() / "t.txt"
+@pytest.mark.parametrize("name", ["t.txt", "history.json", "library.sqlite3", "library.sqlite3-wal"])
+def test_app_data_alone_does_not_authorize_read(data_dir: Path, name: str) -> None:
+    f = desktop_bridge._data_dir() / name
     f.write_text("привет", encoding="utf-8")
-    res = desktop_bridge.read_text(str(f))
-    assert res["exists"] is True
-    assert res["text"] == "привет"
+    assert desktop_bridge.read_text(str(f)) == {"exists": False, "text": None}
 
 
 def test_read_text_history_referenced_is_in_scope(tmp_path: Path, data_dir: Path) -> None:
@@ -892,7 +947,8 @@ def test_read_text_out_of_scope_denied(tmp_path: Path, data_dir: Path) -> None:
 
 def test_read_text_binary_in_scope_handled(data_dir: Path) -> None:
     # REL side of SEC-003: a non-UTF-8 file in scope fails cleanly, not with a raw traceback.
-    f = desktop_bridge._data_dir() / "blob.bin"
+    f = desktop_bridge._data_dir() / "blob.txt"
+    desktop_bridge._append_history({"id": "h1", "summary_path": str(f)})
     f.write_bytes(b"\xff\xfe\x00\x01")
     res = desktop_bridge.read_text(str(f))
     assert res["exists"] is False

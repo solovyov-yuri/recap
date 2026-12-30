@@ -297,6 +297,13 @@ routes runs through it:
 
 ### `resummarize`
 
+Для повтора достаточно `transcript_path`. Если `summary_path` опущен, первое имя —
+`<имя транскрипта>_summary.txt`. При повторе после сохранённого результата или занятом
+TXT/JSON bridge создаёт пару в `versions/<id запуска>/`. Для результатов full/transcribe
+корень — папка транскрипта, для внешнего TXT — `output_dir` или `app-data/results`.
+У `run_recap` при коллизии корень — папка запрошенного саммари. Клиент использует только
+пути из результата. Связь с предыдущей попыткой в истории обозначает `parent_run_id`.
+
 **Streaming** (second NDJSON channel besides `run_recap`). Re-runs only summarization on an existing
 transcript — the partial_success recovery path («Повторить суммаризацию»); never re-transcribes.
 
@@ -482,6 +489,9 @@ Output:
 ```
 
 ### `read_text`
+
+Доступны только зарегистрированные в истории TXT транскрипта или саммари и JSON саммари.
+Расположение внутри данных приложения само по себе доступа не даёт.
 
 Читает файл результата с диска (используется, чтобы заново открыть запись истории). Отсутствующий
 файл — не ошибка.

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from config import Settings
+from summary_versions import SummaryDestination
 
 if TYPE_CHECKING:
     from models import MeetingSummary
@@ -65,6 +66,7 @@ class RunOptions:
     provider: str | None = None
     model: str | None = None
     mode: str | None = None
+    destination: SummaryDestination | None = None
 
 
 @dataclass(frozen=True)
@@ -511,8 +513,11 @@ def _summarize_and_export(
     # the desktop edits Telegram-ready plain text, the CLI keeps Markdown.
     summary_text = render_summary(summary)
     try:
-        write_text_atomic(summary_path, summary_text)
-        write_text_atomic(summary_json_path, to_json(summary))
+        if options.destination is not None:
+            summary_path, summary_json_path = options.destination.save(summary_path, summary_text, to_json(summary))
+        else:
+            write_text_atomic(summary_path, summary_text)
+            write_text_atomic(summary_json_path, to_json(summary))
     except OSError as exc:
         msg = f"Не удалось сохранить саммари: {exc}"
         emit(ProgressEvent(STEP_EXPORT, "error", msg))

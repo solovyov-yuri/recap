@@ -201,6 +201,14 @@ function browserBridge(): Bridge {
   const apiKeys: Record<string, boolean> = {};
   let history: HistoryItem[] = [];
   const files: Record<string, string> = {};
+  const freshSummary = (req: RunRequest, transcript: string) => {
+    const path = req.summary_path ?? transcript.replace(/\.txt$/i, "_summary.txt");
+    const previous = history.some((h) => h.transcript_path === transcript && h.summary_path);
+    if (!previous && !(path in files) && !(path.replace(/\.txt$/i, ".json") in files)) return path;
+    const normalized = path.replaceAll("\\", "/");
+    const split = normalized.lastIndexOf("/") + 1;
+    return `${normalized.slice(0, split)}versions/${crypto.randomUUID()}/${normalized.slice(split)}`;
+  };
   let cancelled = false;
   let mockModelInstalled = false;
 
@@ -390,7 +398,6 @@ function browserBridge(): Bridge {
         return result;
       }
 
-      const summaryPath = req.summary_path ?? "C:/recap/summary.txt";
       const failLLM = provider === "openai" && !apiKeys["openai"];
       let result: RunResult;
       if (failLLM) {
@@ -422,6 +429,7 @@ function browserBridge(): Bridge {
         emit({ step: "summarize", status: "success", message: "Саммари готово.", percent: null, path: null });
         emit({ step: "export", status: "running", message: "Сохранение результатов…", percent: null, path: null });
         await delay(250);
+        const summaryPath = freshSummary(req, transcriptPath);
         emit({ step: "export", status: "success", message: `Готово: ${summaryPath}`, percent: null, path: summaryPath });
         files[summaryPath] = MOCK_SUMMARY;
         result = {
@@ -440,11 +448,11 @@ function browserBridge(): Bridge {
     },
     async resummarize(req, onProgress) {
       cancelled = false;
+      req = { ...req, run_mode: "summarize" };
       const provider = req.overrides?.provider ?? settings.summarization.model.provider;
       const src = req.audio_path ?? req.transcript_path ?? "summary";
       const name = src.split(/[\\/]/).pop() ?? src;
       const transcriptPath = req.transcript_path ?? "C:/recap/transcript.txt";
-      const summaryPath = req.summary_path ?? "C:/recap/summary.txt";
       const transcriptText = files[transcriptPath] ?? MOCK_TRANSCRIPT;
       onProgress({
         step: "transcribe",
@@ -491,6 +499,7 @@ function browserBridge(): Bridge {
           return stopped;
         }
         onProgress({ step: "summarize", status: "success", message: "Саммари готово.", percent: null, path: null });
+        const summaryPath = freshSummary(req, transcriptPath);
         onProgress({ step: "export", status: "success", message: `Готово: ${summaryPath}`, percent: null, path: summaryPath });
         files[summaryPath] = MOCK_SUMMARY;
         result = {

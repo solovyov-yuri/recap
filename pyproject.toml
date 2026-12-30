@@ -36,6 +36,7 @@ packaging = ["pyinstaller>=6,<7"]
 sources = {"src" = ""}
 include = [
     "/src/*.py",
+    "/src/library/*.py",
     "/src/providers/*.py",
 ]
 
