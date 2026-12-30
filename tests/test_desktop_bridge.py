@@ -438,6 +438,14 @@ def test_standalone_versions_are_independently_editable(tmp_path: Path, patch_fa
         lib.import_history()
         (card,) = lib.search().items
         assert lib.get_item(card.id).version_ids == (entries[1]["id"], entries[0]["id"])
+        lib.set_content_search(True)
+        assert lib.index_pending() == 1
+    with Library(data_dir) as lib:
+        (hit,) = lib.search("резюме").items
+        assert (hit.matched_run_id, hit.version, hit.versions) == (entries[1]["id"], 1, 2)
+        assert lib.search("вторая").items[0].version == 2
+        assert lib.search("обсужд").items[0].field == "transcript"
+        assert not desktop_bridge.read_text(str(data_dir / "library.sqlite3"))["exists"]
 
 
 def test_save_summary_accepts_the_path_a_run_produced(tmp_path: Path, patch_factory: None, data_dir: Path) -> None:

@@ -5,11 +5,31 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 APPLICATION_ID = 0x5243504C  # RCPL
-VERSION = 1
+VERSION = 2
+
+_SEARCH_SCHEMA = (
+    "ALTER TABLE meta ADD COLUMN content_search INTEGER NOT NULL DEFAULT 0",
+    """CREATE TABLE documents (
+        id INTEGER PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('metadata','summary','transcript')),
+        artifact_id INTEGER REFERENCES artifacts(id) ON DELETE CASCADE,
+        UNIQUE(item_id, role, artifact_id)
+    )""",
+    "CREATE INDEX document_artifacts ON documents(artifact_id)",
+    """CREATE TABLE jobs (
+        item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        lease TEXT,
+        expires REAL NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX ready_jobs ON jobs(expires)",
+)
 
 # Execute statements individually. executescript() can implicitly commit the migration.
 _SCHEMA = (
@@ -105,7 +125,7 @@ def _version(db: sqlite3.Connection) -> int:
     if version == 0:
         if app or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
             raise SchemaError("Refusing to initialize a non-empty database")
-    elif app != APPLICATION_ID or version != VERSION:
+    elif app != APPLICATION_ID or version < 1:
         raise SchemaError("Unsupported library database")
     return version
 
@@ -118,12 +138,26 @@ def connect(directory: Path) -> sqlite3.Connection:
         db.execute("PRAGMA foreign_keys=ON")
         with transaction(db, write=False):
             version = _version(db)
-        if not version:
+        if version < VERSION:
             with transaction(db):
-                if _version(db) == 0:
+                version = _version(db)
+                if version == 0:
                     for statement in _SCHEMA:
                         db.execute(statement)
                     db.execute(f"PRAGMA application_id={APPLICATION_ID}")
+                elif version == 1:
+                    # BEGIN IMMEDIATE blocks writers. A separate reader includes committed WAL pages.
+                    backup = directory / f"library-v1-{uuid4()}.sqlite3.bak"
+                    with (
+                        closing(sqlite3.connect(directory / "library.sqlite3")) as reader,
+                        closing(sqlite3.connect(backup)) as snapshot,
+                    ):
+                        reader.backup(snapshot)
+                        if snapshot.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                            raise SchemaError("Invalid migration backup")
+                if version < 2:
+                    for statement in _SEARCH_SCHEMA:
+                        db.execute(statement)
                     db.execute(f"PRAGMA user_version={VERSION}")
         # Concurrent first opens can race on the journal change, which can return
         # SQLITE_BUSY immediately even with a busy timeout.

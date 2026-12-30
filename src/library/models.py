@@ -90,6 +90,20 @@ class Run:
 
 
 @dataclass(frozen=True)
+class SnippetPart:
+    text: str
+    hit: bool
+
+
+@dataclass(frozen=True)
+class IndexStatus:
+    available: bool
+    enabled: bool
+    pending: int
+    unreadable: int
+
+
+@dataclass(frozen=True)
 class Card:
     id: str
     title: str
@@ -104,6 +118,10 @@ class Card:
     matched_run_id: str
     matched_status: str
     matched_at: str
+    field: str | None = None
+    snippet: tuple[SnippetPart, ...] = ()
+    version: int | None = None
+    versions: int = 0
 
 
 @dataclass(frozen=True)
@@ -151,6 +169,8 @@ class Cursor:
     query: str
     tags: tuple[str, ...]
     filters: Filters
+    score: float | None = None
+    sort: str = "relevance"
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from utils import write_text_atomic
 
+from .indexing import refresh
 from .models import Run, path_key
 from .schema import transaction
 from .storage import append, changed
@@ -150,6 +151,7 @@ def import_history(db: sqlite3.Connection, directory: Path) -> ImportReport:
         runs, skipped, replaced = _parse(text, digest)
         _register(db, runs)
         _verify(db, runs)
+        refresh(db)
         if source.read_bytes() != raw:
             raise HistoryError("History changed during import")
         db.execute("UPDATE meta SET history_digest=?", (digest,))
