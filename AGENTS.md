@@ -118,6 +118,8 @@ src/
 ├── models.py         # MeetingSummary / Section / Action — structured summary, the single source of truth
 ├── summary_schema.py # JSON schema for response_format + parse_summary_json() (LLM JSON → MeetingSummary)
 ├── utils.py          # write_text_atomic()
+├── library/          # SQLite catalog and explicit offline history import (proposal 0005).
+│                     #   Desktop still uses history.json. Catalog paths are metadata, never read grants.
 ├── preprocessing.py  # preprocess_audio() + prepared_audio() context manager (ffmpeg)
 ├── prompts.py        # PROMPTS[lang][mode] + CHUNK_PROMPTS + JSON_PROMPTS[lang][mode]; get_prompt()
 ├── cuda_support.py   # portable build: NVIDIA GPU detection (ctypes, driver only) + on-demand CUDA

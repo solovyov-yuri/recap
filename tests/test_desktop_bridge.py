@@ -383,6 +383,39 @@ def test_run_recap_success_writes_history(tmp_path: Path, patch_factory: None, d
     assert "summary_text" not in entry
 
 
+def test_offline_library_import_of_bridge_run_retry_and_cancel(
+    tmp_path: Path, patch_factory: None, data_dir: Path
+) -> None:
+    from library import Library
+
+    audio = tmp_path / "Заседание.wav"
+    audio.write_bytes(b"RIFF" + b"\x00" * 32)
+    payload = {
+        "audio_path": str(audio),
+        "transcript_path": str(tmp_path / "Заседание.txt"),
+        "summary_path": str(tmp_path / "one.txt"),
+        "overrides": {"provider": "ollama", "mode": "medium"},
+    }
+    assert desktop_bridge.run_recap(payload).status == "success"
+    retry = dict(payload, summary_path=str(tmp_path / "two.txt"))
+    assert desktop_bridge.resummarize(retry).status == "success"
+    assert desktop_bridge.resummarize(retry, cancel=lambda: True).status == "cancelled"
+    entries = desktop_bridge.get_history()["items"]
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert not (data_dir / "library.sqlite3").exists()
+    with Library(data_dir) as lib:
+        assert lib.import_history().imported == 3
+    with Library(data_dir) as lib:
+        (card,) = lib.search("заседание").items
+        assert card.latest_status == "cancelled"
+        assert card.current_summary_run_id == entries[1]["id"]
+        item = lib.get_item(card.id)
+        assert item.version_ids == (entries[2]["id"], entries[1]["id"])
+        assert [run.id for run in item.runs] == [entry["id"] for entry in entries]
+    assert desktop_bridge.get_history()["items"] == entries
+    assert all(p.read_bytes() == contents for p, contents in before.items())
+
+
 def test_save_summary_accepts_the_path_a_run_produced(tmp_path: Path, patch_factory: None, data_dir: Path) -> None:
     # The live flow: the UI edits the summary of a finished run and saves it back to the very path
     # the run reported, which the history entry references.
